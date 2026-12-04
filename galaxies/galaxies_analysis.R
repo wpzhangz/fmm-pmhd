@@ -2,16 +2,13 @@
 
 # Reproducible density analysis of the corrected MASS galaxies data.
 #
-# The default target is the Gaussian KDE with the Sheather--Jones direct
-# plug-in bandwidth used in the Venables--Ripley MASS example.  The option
-# --bandwidth=nrd0-0.8 instead reproduces the Epanechnikov KDE and bandwidth
-# rule used in Scenarios 1 and 2.
-#
-# Main paper analysis:
+# Paper defaults: Epanechnikov KDE at the LSCV bandwidth rounded to 515 km/s,
+# order-specific starts, and the rightmost eligible jump at least 35% of
+# the largest eligible jump. Recheck the bandwidth on the corrected data.
 #   Rscript galaxies_analysis.R
-#
-# Quick smoke test:
-#   Rscript galaxies_analysis.R --quick --force
+#   Rscript galaxies_analysis.R --quick
+# Other bandwidths: --bandwidth=sj-dpi, --bandwidth=nrd0-0.8,
+# --bandwidth=gaussian-nrd0-0.8. Add --order-starts for mixed-order starts.
 #
 # The lambda path is checkpointed after every fitted value and can be resumed
 # after interruption. Order selection remains part of the fitting run rather
@@ -66,7 +63,27 @@ read_galaxies <- function() {
 }
 
 # ---------------------------------------------------------------------------
-# Completed penalized path and trimmed dominant-jump elbow
+# Exact leave-one-out least-squares criterion for the Epanechnikov kernel.
+# b is the support radius, not R's standard-deviation bandwidth h.
+galaxies_lscv <- function(x) {
+  n <- length(x)
+  distances <- as.numeric(stats::dist(x))
+  score <- function(h) {
+    b <- sqrt(5) * h
+    u <- distances / b
+    # Convolution of two unit-radius kernels at pairwise separation u.
+    conv <- 3 / 160 * pmax(2 - u, 0)^3 * (u^2 + 6 * u + 4)
+    integrated <- (0.6 * n + 2 * sum(conv)) / (n^2 * b)
+    loo <- 3 * sum(pmax(1 - u^2, 0)) / (n * (n - 1) * b)
+    integrated - loo
+  }
+  grid <- seq(5, 4000, by = 5)
+  i <- which.min(vapply(grid, score, numeric(1)))
+  if (i == 1L || i == length(grid)) stop("LSCV minimum at search boundary.")
+  stats::optimize(score, grid[i + c(-1L, 1L)])$minimum
+}
+
+# Completed penalized path and trimmed parsimonious elbow
 # ---------------------------------------------------------------------------
 
 isotonic_profile <- function(K, H2) {
@@ -79,27 +96,41 @@ isotonic_profile <- function(K, H2) {
   curve
 }
 
-select_trimmed_dominant_jump <- function(compressed) {
-  if (is.null(compressed) || nrow(compressed) < 3L)
-    return(list(success = FALSE, reason = "fewer than three orders"))
+select_trimmed_parsimonious <- function(compressed, eta = 0.35) {
+  # NULL is reserved for the separate Shapley analysis's original rule.
+  legacy <- is.null(eta)
+  if (!legacy && (length(eta) != 1L || !is.finite(eta) || eta <= 0 || eta > 1))
+    stop("eta must be in (0, 1].")
+  if (is.null(compressed) || !nrow(compressed))
+    return(list(success = FALSE, reason = "empty path"))
   curve <- isotonic_profile(compressed$K, compressed$H2_star)
   curve <- curve[order(curve$K, decreasing = TRUE), , drop = FALSE]
-  jumps <- diff(curve$H2)
-  eligible <- if (length(jumps) >= 3L)
-    2L:length(jumps) else seq_along(jumps)
-  eligible <- eligible[
-    curve$K[eligible + 1L] != 1L &
-      is.finite(jumps[eligible]) & jumps[eligible] > 0
-  ]
+  if (nrow(curve) < 3L)
+    return(list(success = FALSE, reason = "fewer than three orders"))
+  jumps <- pmax(diff(curve$H2), 0)
+  idx <- seq_along(jumps)
+  interior <- (idx > 1L | (legacy && length(jumps) < 3L)) &
+    curve$K[idx + 1L] != 1L
+  eligible <- which(interior & is.finite(jumps) & jumps > 0)
   if (!length(eligible))
     return(list(success = FALSE, reason = "no eligible positive jump"))
-  index <- eligible[which.max(jumps[eligible])]
-  list(
-    success = TRUE, reason = "success",
-    K = as.integer(curve$K[index]),
-    curve = curve, jumps = jumps, eligible = eligible,
-    dominant = index, dominant_jump = jumps[index]
-  )
+  dominant <- eligible[which.max(jumps[eligible])]
+  cutoff <- (eta %||% 1) * jumps[dominant]
+  substantial <- eligible[jumps[eligible] >= cutoff]
+  index <- if (legacy) dominant else max(substantial)
+  list(success = TRUE, reason = "success", K = curve$K[index],
+       curve = curve, jumps = jumps, eligible = eligible, interior = interior,
+       substantial = substantial, eta = eta, cutoff = cutoff,
+       chosen = index, selected_jump = jumps[index],
+       dominant = dominant, dominant_jump = jumps[dominant])
+}
+
+jump_table <- function(s) {
+  j <- seq_along(s$jumps)
+  data.frame(j = j, from_K = s$curve$K[j], to_K = s$curve$K[j + 1L],
+             D_j = s$jumps, interior = s$interior, eligible = j %in% s$eligible,
+             cutoff = s$cutoff, substantial = j %in% s$substantial,
+             selected = j == s$chosen)
 }
 
 resize_penalized_init <- function(init, target_K) {
@@ -355,10 +386,22 @@ complete_and_select_pmhd <- function(x, path_result, config, seed) {
   polishing <- polish_augmented_orders(
     x, path_result, augmented, additions, config, seed
   )
-  augmented <- polishing$augmented
-  selection <- select_trimmed_dominant_jump(augmented)
+  # Shapley sources this routine but does not use the galaxies paper rule.
+  eta <- if (startsWith(config$version %||% "", "shapley_")) NULL else
+    config$eta %||% 0.35
+  select_completed_path(path_result, polishing$augmented, additions,
+                        polishing$fits, length(requests) > 0L, eta)
+}
+
+# The same selector can be checked against already fitted penalized candidates.
+select_completed_path <- function(path_result, augmented, additions, polished,
+                                  triggered, eta = 0.35) {
+  selection <- select_trimmed_parsimonious(augmented, eta)
   if (!isTRUE(selection$success))
-    stop("Trimmed dominant-jump elbow failed: ", selection$reason)
+    stop("Trimmed elbow failed: ", selection$reason)
+  progress_message("Eligible maximum = ", signif(selection$dominant_jump, 7),
+                   ", cutoff = ", signif(selection$cutoff, 7),
+                   ", selected jump = ", signif(selection$selected_jump, 7))
   K <- selection$K
   candidates <- Filter(
     Negate(is.null), list(best_path_fit_for_order(path_result, K))
@@ -366,7 +409,7 @@ complete_and_select_pmhd <- function(x, path_result, config, seed) {
   candidates <- c(
     candidates,
     Filter(function(fit) as.integer(fit$Khat) == K, additions),
-    Filter(function(fit) as.integer(fit$Khat) == K, polishing$fits)
+    Filter(function(fit) as.integer(fit$Khat) == K, polished)
   )
   if (!length(candidates))
     stop("Selected order has no penalized fit.")
@@ -379,80 +422,11 @@ complete_and_select_pmhd <- function(x, path_result, config, seed) {
   )
   list(
     fit = fit, K = K, lambda = fit$lambda,
-    triggered = length(requests) > 0L,
-    additions = additions, polished = polishing$fits,
+    triggered = triggered,
+    additions = additions, polished = polished,
     augmented = augmented,
     selection = selection
   )
-}
-
-build_display_order_profile <- function(x, result, config, seed) {
-  orders <- seq.int(2L, config$K_max)
-  rows <- vector("list", length(orders))
-  fits <- vector("list", length(orders))
-  names(fits) <- as.character(orders)
-
-  for (j in seq_along(orders)) {
-    K <- orders[j]
-    path_fit <- best_path_fit_for_order(result$path, K)
-    candidates <- Filter(
-      Negate(is.null),
-      c(
-        list(path_fit),
-        Filter(
-          function(fit)
-            !is.null(fit) && as.integer(fit$Khat) == K,
-          result$selected$additions
-        ),
-        Filter(
-          function(fit)
-            !is.null(fit) && as.integer(fit$Khat) == K,
-          result$selected$polished
-        )
-      )
-    )
-    source <- if (length(candidates)) "lambda path" else
-      "fixed-order penalized completion"
-
-    if (!length(candidates)) {
-      completion_lambdas <- unique(
-        result$selected$lambda * c(0.25, 0.50, 1)
-      )
-      progress_message(
-        "Display-profile completion ", j, "/", length(orders),
-        ": fitting missing K=", K, " at ",
-        length(completion_lambdas), " penalized lambda value(s)."
-      )
-      for (ell in seq_along(completion_lambdas)) {
-        lambda <- completion_lambdas[ell]
-        trial <- fit_pmhd_at_lambda(
-          x = x, K = K, lambda = lambda,
-          kde = result$path$kde,
-          nstart = max(10L, config$gap_nstart),
-          gamma = config$gamma,
-          warm = list(resize_penalized_init(result$pmhd, K)),
-          seed = seed + 900000L + K * 101L + ell,
-          fit_control = config$fit_control
-        )
-        if (isTRUE(trial$success) &&
-            as.integer(trial$fit$K_exact) == K)
-          candidates[[length(candidates) + 1L]] <- trial$fit
-      }
-    }
-    if (!length(candidates))
-      stop("Could not construct the display profile at K=", K, ".")
-
-    losses <- vapply(candidates, function(fit) fit$H2, numeric(1))
-    fit <- candidates[[which.min(losses)]]
-    fits[[as.character(K)]] <- fit
-    rows[[j]] <- data.frame(
-      K = K, H2 = fit$H2, H = sqrt(pmax(fit$H2, 0)),
-      log_H = log(sqrt(pmax(fit$H2, .Machine$double.xmin))),
-      lambda = fit$lambda, source = source,
-      stringsAsFactors = FALSE
-    )
-  }
-  list(profile = do.call(rbind, rows), fits = fits)
 }
 
 # ---------------------------------------------------------------------------
@@ -518,6 +492,7 @@ analyze_galaxies_once <- function(
       fit_control = config$fit_control
     ),
     resume_checkpoint = resume_path_checkpoint,
+    order_starts = isTRUE(config$order_starts),
     fit_control = config$fit_control
   )
   if (!isTRUE(path$success))
@@ -555,7 +530,7 @@ analyze_galaxies_once <- function(
     H_reduction = 1 - summary$H[1L] / summary$H[2L],
     H2_reduction = 1 - summary$H2[1L] / summary$H2[2L],
     reference = paste(
-      "corrected-data Gaussian KDE with",
+      "corrected-data", kde$kernel, "KDE with",
       kde$bandwidth_method, "bandwidth"
     )
   )
@@ -570,7 +545,7 @@ write_selector_figure <- function(result, file, n) {
   path <- result$path$path
   path <- path[path$success & is.finite(path$H2), , drop = FALSE]
   selected <- result$selected
-  K_max <- max(result$display_profile$profile$K)
+  K_max <- max(selected$selection$curve$K, path$K_monotone, na.rm = TRUE)
   positive <- path$lambda[path$lambda > 0]
   floor <- if (length(positive)) min(positive) / 2 else 1e-6
   x <- pmax(path$lambda, floor)
@@ -581,7 +556,7 @@ write_selector_figure <- function(result, file, n) {
   graphics::plot(
     x, n * path$H2, type = "b", log = "x", pch = 16,
     xlab = expression(lambda), ylab = expression(n * H^2),
-    col = "black", main = "Hellinger loss path"
+    col = "black", main = "(a) Hellinger loss path"
   )
   graphics::abline(v = selected_x, lty = 2, col = "firebrick")
   graphics::par(new = TRUE)
@@ -599,20 +574,21 @@ write_selector_figure <- function(result, file, n) {
     lty = c(1, 1, 2), pch = c(16, NA, NA), bty = "n"
   )
 
-  profile <- result$display_profile$profile
-  graphics::plot(
-    profile$K, profile$log_H, type = "b", pch = 16,
-    xlab = "penalized order K", ylab = expression(log(H[K])),
-    xaxt = "n", xlim = c(2, K_max),
-    main = "Completed order profile"
+  tab <- jump_table(selected$selection)
+  graphics::par(mar = c(4.5, 5, 3.2, 1.2))
+  colours <- ifelse(tab$selected, "firebrick",
+                    ifelse(tab$interior, "grey25", "grey75"))
+  mid <- graphics::barplot(
+    tab$D_j, names.arg = paste(tab$from_K, "->", tab$to_K),
+    ylim = c(0, 1.23 * max(tab$D_j)), col = colours, border = NA,
+    xlab = "Order transition", ylab = expression(D[j]),
+    main = "(b) Loss increase on reducing the order", cex.main = 0.95
   )
-  graphics::axis(1, at = seq.int(2L, K_max))
-  graphics::abline(v = selected$K, lty = 2, col = "firebrick")
-  selected_row <- profile[profile$K == selected$K, , drop = FALSE]
-  graphics::points(
-    selected_row$K, selected_row$log_H,
-    pch = 21, bg = "firebrick", cex = 1.5
-  )
+  graphics::abline(h = tab$cutoff[1L], lty = 2, col = "grey45")
+  graphics::text(mid, tab$D_j, sprintf("%.6f", tab$D_j), pos = 3, cex = 0.8)
+  labels <- ifelse(tab$selected, paste("Selected K =", selected$K),
+                   ifelse(tab$interior, "", "Trimmed"))
+  graphics::text(mid, tab$D_j + 0.085 * max(tab$D_j), labels, pos = 3, cex = 0.8)
 }
 
 write_fit_figure <- function(x, result, file) {
@@ -712,6 +688,21 @@ write_outputs <- function(result, output_dir, metadata, x) {
   path <- result$path$path
   augmented <- result$selected$augmented
   curve <- result$selected$selection$curve
+  if (isTRUE(metadata$order_starts)) {
+    audit <- do.call(rbind, lapply(result$path$records, function(r) {
+      do.call(rbind, lapply(seq_along(r$fits), function(i) {
+        z <- r$fits[[i]]
+        data.frame(lambda = r$lambda, start = i, source = z$start_type,
+                   initial_K = z$initial_K, working_K = metadata$K_max,
+                   fitted_K = z$Khat %||% NA_integer_,
+                   admissible = isTRUE(z$admissible),
+                   H2 = z$H2 %||% NA_real_, Q = z$Q %||% NA_real_,
+                   reason = z$error %||% z$reason %||% "")
+      }))
+    }))
+    utils::write.csv(audit, file.path(output_dir, "galaxies_start_audit.csv"),
+                     row.names = FALSE)
+  }
   utils::write.csv(
     data.frame(index = seq_along(x), velocity = x),
     file.path(output_dir, "galaxies_data_used.csv"),
@@ -720,7 +711,8 @@ write_outputs <- function(result, output_dir, metadata, x) {
   utils::write.csv(
     data.frame(
       kernel = result$path$kde$kernel,
-      bandwidth_selector = result$path$kde$bandwidth_method,
+      bandwidth_selector = metadata$bandwidth_label,
+      lscv_unrounded = metadata$lscv_unrounded %||% NA_real_,
       bandwidth_km_s = result$path$kde$bandwidth,
       grid_n = result$path$kde$grid_n,
       observation_78 = x[78L],
@@ -742,12 +734,17 @@ write_outputs <- function(result, output_dir, metadata, x) {
     row.names = FALSE
   )
   utils::write.csv(
-    result$display_profile$profile,
-    file.path(output_dir, "galaxies_display_order_profile.csv"),
+    jump_table(result$selected$selection),
+    file.path(output_dir, "galaxies_selector_jumps.csv"),
     row.names = FALSE
   )
   selector_summary <- data.frame(
-    selector = "trimmed dominant-jump elbow",
+    selector = "trimmed parsimonious elbow",
+    eta = result$selected$selection$eta,
+    cutoff = result$selected$selection$cutoff,
+    selected_jump = result$selected$selection$selected_jump,
+    selected_path_H2 = result$selected$fit$H2,
+    normalized_grid_H2 = result$summary$H2[1L],
     Khat = result$selected$K,
     lambda = result$selected$lambda,
     dominant_jump = result$selected$selection$dominant_jump,
@@ -810,18 +807,18 @@ write_outputs <- function(result, output_dir, metadata, x) {
 }
 
 run_galaxies_analysis <- function(
-    output_dir = file.path(.galaxies_script_dir, "galaxies_results"),
+    output_dir = file.path(.galaxies_script_dir, "galaxies_paper_results"),
     force = FALSE, quick = FALSE,
     K_max = 8L, lambda_n = 81L, lambda_min = 1e-4,
     lambda_max = 0.5, nstart = 20L, gap_nstart = 6L,
     polish_nstart = 12L,
     gamma = 3, grid_n = 1024L,
-    bandwidth_method = "sj-dpi",
+    bandwidth_method = "epan-h515",
     alpha_lower = 1, alpha_upper = 8.5,
-    seed = 20250420L) {
+    seed = 20250420L, order_starts = identical(bandwidth_method, "epan-h515")) {
   if (quick) {
     lambda_n <- 7L
-    nstart <- 6L
+    nstart <- if (order_starts) max(6L, K_max) else 6L
     gap_nstart <- 3L
     polish_nstart <- 3L
     grid_n <- 192L
@@ -835,7 +832,7 @@ run_galaxies_analysis <- function(
   )
   bandwidth_method <- match.arg(
     bandwidth_method,
-    c("sj-dpi", "nrd0-0.8", "gaussian-nrd0-0.8")
+    c("sj-dpi", "nrd0-0.8", "gaussian-nrd0-0.8", "epan-h515")
   )
   old_bandwidth_option <- getOption("pmhd.bandwidth_method")
   options(pmhd.bandwidth_method = bandwidth_method)
@@ -845,13 +842,22 @@ run_galaxies_analysis <- function(
   )
   bandwidth_tag <- switch(
     bandwidth_method,
+    "epan-h515" = "epan_h515",
     "sj-dpi" = "sjdpi",
     "nrd0-0.8" = "epan_nrd08",
     "gaussian-nrd0-0.8" = "gauss_nrd08"
   )
   bandwidth_label <- if (bandwidth_method == "sj-dpi")
     "Sheather-Jones direct plug-in" else "0.8 * bw.nrd0"
-  kernel_label <- if (bandwidth_method == "nrd0-0.8")
+  lscv_unrounded <- NULL
+  if (bandwidth_method == "epan-h515") {
+    lscv_unrounded <- galaxies_lscv(x)
+    if (round(lscv_unrounded) != 515)
+      stop("LSCV no longer rounds to 515 km/s. Check the galaxies input.")
+    bandwidth_label <- "leave-one-out LSCV rounded to 515 km/s"
+    progress_message("LSCV h = ", signif(lscv_unrounded, 8), " km/s.")
+  }
+  kernel_label <- if (bandwidth_method %in% c("nrd0-0.8", "epan-h515"))
     "Epanechnikov" else "Gaussian"
   progress_message(
     "Using ", kernel_label, " KDE with bandwidth ", bandwidth_label, "."
@@ -876,7 +882,8 @@ run_galaxies_analysis <- function(
     support_tol = 1e-8
   )
   config <- list(
-    version = paste0("galaxies_", bandwidth_tag, "_density_dominant_v2"),
+    version = paste0("galaxies_", bandwidth_tag, "_parsimonious_v3"),
+    eta = 0.35,
     path_version = paste0("galaxies_", bandwidth_tag, "_density_v1"),
     K_max = K_max, lambda_grid = lambda_grid,
     lambda_max = lambda_max,
@@ -884,7 +891,7 @@ run_galaxies_analysis <- function(
     polish_nstart = polish_nstart,
     gamma = gamma, grid_n = grid_n,
     bandwidth_method = bandwidth_method,
-    bandwidth_label = bandwidth_label,
+    bandwidth_label = bandwidth_label, lscv_unrounded = lscv_unrounded,
     kernel_label = kernel_label,
     alpha_lower = alpha_lower, alpha_upper = alpha_upper, seed = seed,
     support_tol = 1e-8,
@@ -892,6 +899,15 @@ run_galaxies_analysis <- function(
     polish_lambda_factors = c(0.50, 1),
     fit_control = fit_control
   )
+  if (order_starts) {
+    config$order_starts <- TRUE
+    config$version <- paste0(config$version, "_order_starts_v1")
+    config$path_version <- paste0(config$path_version, "_order_starts_v1")
+    output_dir <- file.path(output_dir, paste0(
+      "order_starts_v1_", bandwidth_tag, if (quick) "_quick" else ""))
+    progress_message("Using order-specific starts in the common working model. Output: ",
+                     output_dir)
+  }
   metadata <- c(
     config,
     list(
@@ -900,7 +916,7 @@ run_galaxies_analysis <- function(
       omitted_observation = "5607 (following Roeder 1990)",
       kernel = kernel_label,
       bandwidth = bandwidth_label,
-      support = "exact simplex zeros; no pruning threshold"
+      support = "pi > support_tol (numerical tolerance)"
     )
   )
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
@@ -908,7 +924,7 @@ run_galaxies_analysis <- function(
     output_dir,
     paste0(
       "galaxies_analysis_checkpoint_", bandwidth_tag,
-      "_dominant_v2.rds"
+      "_parsimonious_v3.rds"
     )
   )
   path_checkpoint_file <- file.path(
@@ -945,21 +961,10 @@ run_galaxies_analysis <- function(
       path_checkpoint_file = path_checkpoint_file,
       resume_path_checkpoint = !force
     )
+    progress_message("Saving completed checkpoint: ", checkpoint_file)
+    saveRDS(list(metadata = metadata, result = result),
+            checkpoint_file, compress = "gzip")
   }
-  if (is.null(result$display_profile)) {
-    progress_message(
-      "Constructing the K=2,...,", K_max,
-      " penalized display profile."
-    )
-    result$display_profile <- build_display_order_profile(
-      x, result, config, seed
-    )
-  }
-  progress_message("Saving completed checkpoint: ", checkpoint_file)
-  saveRDS(
-    list(metadata = metadata, result = result),
-    checkpoint_file, compress = "gzip"
-  )
   progress_message("Writing tables, figures, and the result object.")
   write_outputs(result, output_dir, metadata, x)
   progress_message("Main galaxies analysis completed.")
@@ -969,18 +974,19 @@ run_galaxies_analysis <- function(
 
 parse_cli <- function(arguments) {
   config <- list(
-    output_dir = file.path(.galaxies_script_dir, "galaxies_results"),
+    output_dir = file.path(.galaxies_script_dir, "galaxies_paper_results"),
     force = FALSE, quick = FALSE,
     K_max = 8L, lambda_n = 81L, lambda_min = 1e-4,
     lambda_max = 0.5, nstart = 20L, gap_nstart = 6L,
     polish_nstart = 12L,
-    grid_n = 1024L, bandwidth_method = "sj-dpi",
+    grid_n = 1024L, bandwidth_method = "epan-h515",
     seed = 20250420L
   )
   value_after <- function(argument, prefix)
     sub(paste0("^", prefix), "", argument)
   for (argument in arguments) {
     if (argument == "--force") config$force <- TRUE
+    else if (argument == "--order-starts") config$order_starts <- TRUE
     else if (argument == "--quick") config$quick <- TRUE
     else if (grepl("^--out=", argument))
       config$output_dir <- value_after(argument, "--out=")

@@ -147,17 +147,18 @@ make_kde_grid <- function(
     stop("x must contain at least two finite observations.")
   bandwidth_method <- match.arg(
     bandwidth_method,
-    c("sj-dpi", "nrd0-0.8", "gaussian-nrd0-0.8")
+    c("sj-dpi", "nrd0-0.8", "gaussian-nrd0-0.8", "epan-h515")
   )
   h <- switch(
     bandwidth_method,
+    "epan-h515" = 515,
     "sj-dpi" = stats::bw.SJ(x, method = "dpi"),
     "nrd0-0.8" = 0.8 * stats::bw.nrd0(x),
     "gaussian-nrd0-0.8" = 0.8 * stats::bw.nrd0(x)
   )
   if (!is.finite(h) || h <= 0)
     stop("The selected KDE bandwidth is invalid.")
-  gaussian <- bandwidth_method != "nrd0-0.8"
+  gaussian <- !bandwidth_method %in% c("nrd0-0.8", "epan-h515")
   support <- if (gaussian) 6 * h else sqrt(5) * h
   grid <- seq(min(x) - support, max(x) + support, length.out = grid_n)
   u <- outer(grid, x, "-") / h
@@ -171,6 +172,7 @@ make_kde_grid <- function(
     bandwidth = h,
     bandwidth_method = switch(
       bandwidth_method,
+      "epan-h515" = "fixed h = 515 km/s",
       "sj-dpi" = "Sheather-Jones direct plug-in",
       "nrd0-0.8" = "0.8 * bw.nrd0",
       "gaussian-nrd0-0.8" = "0.8 * bw.nrd0"
@@ -823,9 +825,59 @@ make_start_list <- function(x, K, nstart, bounds, warm = NULL, seed = 1L) {
   starts
 }
 
+# Construct each active geometry from all observations at its own order.
+# Inactive slots have plausible locations and participate in the simplex step.
+order_start_list <- function(x, K, nstart, bounds, warm, seed, tol) {
+  set.seed(seed)
+  orders <- if (K == 1L) 1L else seq.int(2L, K)
+  if (nstart < length(orders))
+    stop("Insufficient starts to cover the requested initial orders.")
+  anchors <- initial_aepd_mixture(x, K, bounds)
+  padded <- function(s, random = FALSE) {
+    if (s == K && !random) return(anchors)
+    active <- initial_aepd_mixture(x, s, bounds, random)
+    if (s == K) return(active)
+    available <- seq_len(K)
+    keep <- integer()
+    locations <- active$mu
+    for (j in seq_len(K - s)) {
+      d <- vapply(anchors$mu[available], function(m)
+        min(abs(m - locations)), numeric(1))
+      i <- available[which.max(d)]
+      keep <- c(keep, i)
+      locations <- c(locations, anchors$mu[i])
+      available <- setdiff(available, i)
+    }
+    extra <- lapply(anchors, "[", keep)
+    extra$pi[] <- 0
+    sort_parameters(Map(c, active, extra))
+  }
+  starts <- setNames(lapply(orders, padded), paste0("cluster_K", orders))
+  if (!is.null(warm) && length(starts) < nstart) {
+    if (!is.null(warm$pi)) warm <- list(warm)
+    eligible <- Filter(function(z) isTRUE(z$admissible) &&
+      length(z$pi) == K && is.finite(z$Q), warm)
+    if (length(eligible)) {
+      eligible <- eligible[order(vapply(eligible, "[[", numeric(1), "Q"))]
+      sizes <- vapply(eligible, function(z) sum(z$pi > tol), integer(1))
+      ids <- head(which(!duplicated(sizes)), nstart - length(starts))
+      for (i in ids)
+        starts[[paste0("warm_K", sizes[i])]] <- eligible[[i]][names(anchors)]
+    }
+  }
+  slots <- nstart - length(starts)
+  if (slots > 0L) {
+    schedule <- rep(orders[sample.int(length(orders))], length.out = slots)
+    for (i in seq_len(slots))
+      starts[[paste0("random_", i, "_K", schedule[i])]] <-
+        padded(schedule[i], random = TRUE)
+  }
+  starts
+}
+
 fit_pmhd_at_lambda <- function(x, K, lambda, kde, nstart, gamma,
                                warm = NULL, seed = 1L,
-                               fit_control = list()) {
+                               fit_control = list(), order_starts = FALSE) {
   bounds <- make_parameter_bounds(
     x,
     fit_control$alpha_lower %||% 1,
@@ -834,15 +886,26 @@ fit_pmhd_at_lambda <- function(x, K, lambda, kde, nstart, gamma,
     fit_control$tau_upper %||% 0.99,
     grid_spacing = mean(diff(kde$grid))
   )
-  starts <- make_start_list(x, K, nstart, bounds, warm, seed)
-  fits <- lapply(seq_along(starts), function(s) {
+  tol <- fit_control$support_tol %||% 1e-8
+  starts <- if (order_starts)
+    order_start_list(x, K, nstart, bounds, warm, seed, tol)
+  else make_start_list(x, K, nstart, bounds, warm, seed)
+  run_start <- function(s) {
     args <- c(list(
       x = x, K = K, lambda = lambda, kde = kde,
       init = starts[[s]], gamma = gamma
     ), fit_control)
-    tryCatch(do.call(pmhd_mcp_fit, args), error = function(e)
+    f <- tryCatch(do.call(pmhd_mcp_fit, args), error = function(e)
       structure(list(error = conditionMessage(e)), class = "pmhd_error"))
-  })
+    if (order_starts) {
+      f$start_type <- names(starts)[s]
+      f$initial_K <- sum(starts[[s]]$pi > tol)
+    }
+    f
+  }
+  pool <- getOption("galaxies.start.pool")
+  fits <- if (is.null(pool)) lapply(seq_along(starts), run_start) else
+    parallel::parLapplyLB(pool, seq_along(starts), run_start, chunk.size = 1L)
   good <- which(vapply(
     fits, function(z) is.list(z) && isTRUE(z$admissible) &&
       is.finite(z$Q), logical(1)
@@ -866,6 +929,10 @@ fit_pmhd_at_lambda <- function(x, K, lambda, kde, nstart, gamma,
         init = fits[[best]], gamma = gamma
       ), retry_control)), error = function(e) NULL)
       if (!is.null(retry)) {
+        if (order_starts) {
+          retry$start_type <- paste0("retry_", fits[[best]]$start_type)
+          retry$initial_K <- sum(fits[[best]]$pi > tol)
+        }
         fits[[length(fits) + 1L]] <- retry
         if (isTRUE(retry$admissible)) good <- length(fits)
       }
@@ -944,7 +1011,7 @@ fit_pmhd_path <- function(x, K, lambda_grid = default_lambda_grid(),
                           checkpoint_file = NULL,
                           checkpoint_id = NULL,
                           resume_checkpoint = TRUE,
-                          fit_control = list()) {
+                          fit_control = list(), order_starts = FALSE) {
   lambda_grid <- sort(unique(as.numeric(lambda_grid)))
   if (!length(lambda_grid) || any(!is.finite(lambda_grid)) ||
       any(lambda_grid < 0))
@@ -959,6 +1026,8 @@ fit_pmhd_path <- function(x, K, lambda_grid = default_lambda_grid(),
       lambda_upper_cap < max(lambda_grid))
     stop("lambda_upper_cap must be at least max(lambda_grid).")
   nstart <- as.integer(nstart)
+  if (order_starts && nstart < K)
+    stop("With --order-starts, nstart must be at least K_max to reserve a warm start.")
   max_grid_expansions <- as.integer(max_grid_expansions)
   checkpoint <- NULL
   if (!is.null(checkpoint_file) && resume_checkpoint &&
@@ -1013,6 +1082,7 @@ fit_pmhd_path <- function(x, K, lambda_grid = default_lambda_grid(),
   adaptive_nstart <- max(
     1L, min(as.integer(adaptive_nstart), as.integer(nstart))
   )
+  if (order_starts) adaptive_nstart <- max(K, adaptive_nstart)
   fit_missing_lambda <- function(lambda, starts_at_lambda = nstart) {
     key <- key_of(lambda)
     if (!is.null(records[[key]])) return(invisible(NULL))
@@ -1030,7 +1100,7 @@ fit_pmhd_path <- function(x, K, lambda_grid = default_lambda_grid(),
     record <- fit_pmhd_at_lambda(
       x, K, lambda, kde, starts_at_lambda, gamma, warm,
       seed = seed + as.integer(1e6 * lambda) + length(records) * 1009L,
-      fit_control = fit_control
+      fit_control = fit_control, order_starts = order_starts
     )
     records[[key]] <<- record
     save_path_checkpoint(
@@ -1209,7 +1279,7 @@ fit_pmhd_path <- function(x, K, lambda_grid = default_lambda_grid(),
         nstart = max(adaptive_nstart, 2L), gamma = gamma,
         warm = records[[near_key]]$fits,
         seed = seed + 6000011L,
-        fit_control = fit_control
+        fit_control = fit_control, order_starts = order_starts
       )
       if (isTRUE(reverse$success)) {
         zero_record$fits <- c(zero_record$fits, reverse$fits)
